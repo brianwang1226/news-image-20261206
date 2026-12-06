@@ -15,6 +15,28 @@ function reject(reason: string): never {
   throw new Error(`entry.png rejected: ${reason}`);
 }
 
+// CRC-32 (IEEE) table, built once: used to verify every chunk's checksum,
+// so a corrupted chunk cannot pass as a whole PNG.
+const CRC_TABLE: number[] = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+function chunkCrc(buf: Buffer, start: number, length: number): number {
+  let crc = 0xffffffff;
+  for (let i = start; i < start + length; i++) {
+    crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 // Walk every PNG chunk: the file must start with the PNG signature, its
 // first chunk must be IHDR carrying 1024x1024, no chunk may run past the
 // end of the file, and the last chunk must be IEND with nothing after it.
@@ -40,6 +62,11 @@ function inspectPng(buf: Buffer): void {
     const chunkType = buf.toString("ascii", offset + 4, offset + 8);
     if (offset + 12 + chunkLen > buf.length) {
       reject(`chunk ${chunkType} runs past the end of the file`);
+    }
+    const storedCrc = buf.readUInt32BE(offset + 8 + chunkLen);
+    const actualCrc = chunkCrc(buf, offset + 4, 4 + chunkLen);
+    if (storedCrc !== actualCrc) {
+      reject(`chunk ${chunkType} fails its checksum`);
     }
     if (first) {
       if (chunkType !== "IHDR") {
