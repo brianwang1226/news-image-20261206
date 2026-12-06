@@ -1,44 +1,96 @@
-// Sum up 6 December's world news in one image — make.fun entry.
-// Node 22, stdlib only, no network. Copies the verified entry.png beside
-// this file into the output directory, byte-for-byte, every run.
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+// 6 December 2026 world news, one image — make.fun entry.
+// Node 22, standard library only, no network. Places the verified
+// entry.png beside this file into the output directory, byte for byte,
+// and refuses anything that is not a whole 1024x1024 PNG under 1 MiB.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const src = join(here, "entry.png");
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const MAX_BYTES = 1048576;
+const SIDE = 1024;
+
+function reject(reason: string): never {
+  throw new Error(`entry.png rejected: ${reason}`);
+}
+
+// Walk every PNG chunk: the file must start with the PNG signature, its
+// first chunk must be IHDR carrying 1024x1024, no chunk may run past the
+// end of the file, and the last chunk must be IEND with nothing after it.
+function inspectPng(buf: Buffer): void {
+  if (buf.length > MAX_BYTES) {
+    reject(`is ${buf.length} bytes, over the 1 MiB cap`);
+  }
+  if (buf.length < 8) {
+    reject("is too short to be a PNG file");
+  }
+  for (let i = 0; i < PNG_MAGIC.length; i++) {
+    if (buf[i] !== PNG_MAGIC[i]) {
+      reject("does not start with the PNG signature");
+    }
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let first = true;
+  let closed = false;
+  while (offset + 8 <= buf.length) {
+    const chunkLen = buf.readUInt32BE(offset);
+    const chunkType = buf.toString("ascii", offset + 4, offset + 8);
+    if (offset + 12 + chunkLen > buf.length) {
+      reject(`chunk ${chunkType} runs past the end of the file`);
+    }
+    if (first) {
+      if (chunkType !== "IHDR") {
+        reject("first chunk is not IHDR");
+      }
+      if (chunkLen !== 13) {
+        reject("IHDR chunk has the wrong length");
+      }
+      width = buf.readUInt32BE(offset + 8);
+      height = buf.readUInt32BE(offset + 12);
+      first = false;
+    }
+    if (chunkType === "IEND") {
+      if (chunkLen !== 0) {
+        reject("IEND chunk carries data");
+      }
+      closed = true;
+      offset += 12;
+      break;
+    }
+    offset += 12 + chunkLen;
+  }
+  if (first) {
+    reject("has no chunks at all");
+  }
+  if (!closed) {
+    reject("has no IEND chunk");
+  }
+  if (offset !== buf.length) {
+    reject("has bytes after the IEND chunk");
+  }
+  if (width !== SIDE || height !== SIDE) {
+    reject(`is ${width}x${height}, expected 1024x1024`);
+  }
+}
+
+const folder = dirname(fileURLToPath(import.meta.url));
+const source = join(folder, "entry.png");
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 const target = join(outDir, "entry.png");
 
-const buf = readFileSync(src);
-
-// Refuse to run unless the source is a whole PNG, 1024x1024, <= 1 MiB.
-// Also verify the first chunk is IHDR and the file ends with the IEND
-// chunk, so a truncated or mislabelled file cannot pass as the entry image.
-const IEND = Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-if (buf.length < 33 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e ||
-    buf[3] !== 0x47 || buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a ||
-    buf[7] !== 0x0a || buf[12] !== 0x49 || buf[13] !== 0x48 || buf[14] !== 0x44 ||
-    buf[15] !== 0x52 || !buf.subarray(buf.length - 8).equals(IEND)) {
-  throw new Error("entry.png is not a whole PNG file");
-}
-if (buf.length > 1048576) {
-  throw new Error(`entry.png is ${buf.length} bytes, over the 1 MiB cap`);
-}
-const width = buf.readUInt32BE(16);
-const height = buf.readUInt32BE(20);
-if (width !== 1024 || height !== 1024) {
-  throw new Error(`entry.png is ${width}x${height}, expected 1024x1024`);
-}
+const bytes = readFileSync(source);
+inspectPng(bytes);
 
 mkdirSync(outDir, { recursive: true });
-writeFileSync(target, buf);
+writeFileSync(target, bytes);
 
-// Verify the copy byte-for-byte.
-const copy = readFileSync(target);
-if (!copy.equals(buf)) {
-  throw new Error("output copy differs from entry.png");
+// Confirm the copy is identical, byte for byte.
+const written = readFileSync(target);
+if (!written.equals(bytes)) {
+  reject("output copy differs from entry.png");
 }
-const sha = createHash("sha256").update(buf).digest("hex");
-console.log(`wrote ${target} (${buf.length} bytes, 1024x1024, sha256 ${sha})`);
+const digest = createHash("sha256").update(bytes).digest("hex");
+console.log(`wrote ${target} (${bytes.length} bytes, 1024x1024, sha256 ${digest})`);
